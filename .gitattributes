@@ -1,0 +1,21 @@
+# 统一换行符，避免 Windows/macOS/Linux 之间互相改动整个文件
+* text=auto
+
+# .bat 必须是 CRLF，否则 cmd 解析 goto / 标签可能出错
+*.bat text eol=crlf
+*.cmd text eol=crlf
+
+# 脚本与源码用 LF
+*.py text eol=lf
+*.sh  text eol=lf
+*.md  text eol=lf
+*.txt text eol=lf
+Dockerfile text eol=lf
+
+# 二进制：不做任何转换（PNG 被改换行符会直接损坏）
+*.png binary
+*.jpg binary
+*.ico binary
+*.npz binary
+*.pt  binary
+*.xlsx binary

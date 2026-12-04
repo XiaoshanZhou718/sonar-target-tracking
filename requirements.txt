@@ -1,0 +1,15 @@
+# 声呐弱目标轨迹提取系统 —— 运行依赖
+#
+# 开发机实测版本（Windows / Anaconda / Python 3.14.10）：
+#   numpy 2.5.5   scipy 1.18.1   matplotlib 3.11.2   openpyxl 3.1.5   pillow 13.0.0
+#
+# 说明：
+#   - tkinter 不在本文件里。它是标准库带 GUI 支持，pip 装不了；
+#     命令行批量处理（python -m sonar.cli）不需要它，只有图形界面和人工复核窗口要。
+#   - 版本用范围而不是精确锁定，避免某个版本在别的 Python 上没编译好的 wheel。
+
+numpy>=2.0,<3
+scipy>=1.13,<2
+matplotlib>=3.8,<4
+openpyxl>=3.1,<4
+pillow>=10,<14
