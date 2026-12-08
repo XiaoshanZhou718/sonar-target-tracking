@@ -9,14 +9,16 @@
 
 事件协议（on_event(kind, data)）
     start          {n_datasets}
+    parallel       {workers, n_task}             开了几个进程（1 就不发这个事件）
     dataset_start  {i, name, total}
     dataset_case   {i, name, case, n_tracks}     某个阵算完
-    dataset_done   {i, result, elapsed}
+    dataset_done   {i, n_done, total, result, elapsed}
     dataset_error  {i, name, msg}
     done           {results, xlsx, csv, elapsed, cancelled}
 """
 from __future__ import annotations
 
+import os
 import threading
 import time
 from pathlib import Path
@@ -26,13 +28,47 @@ from .config import Params
 from .engine import DatasetResult, ResultCache, process_dataset
 
 
+def _failed(ds, exc: Exception) -> DatasetResult:
+    """把异常包成一条"失败的数据组"，绝不让整批挂掉。"""
+    res = DatasetResult(key=ds.key(), name=ds.name, root=str(ds.root),
+                        error=f"{type(exc).__name__}: {exc}")
+    res.issues.append({"level": "error", "text": res.error})
+    return res
+
+
+def _worker_run(task):
+    """
+    子进程入口：跑一个数据集，返回 DatasetResult。
+    必须是模块级函数（spawn 靠 pickle 找得到它），也别碰任何界面对象。
+    """
+    ds, params, out_dir, do_render = task
+    os.environ.setdefault("MPLBACKEND", "Agg")
+    import matplotlib
+    matplotlib.use("Agg", force=True)
+    try:
+        return process_dataset(ds, params, Path(out_dir), do_render=do_render)
+    except Exception as e:
+        return _failed(ds, e)
+
+
 class Batch:
     def __init__(self, params: Params | None = None, out_root: Path | str | None = None,
-                 use_cache: bool = True, do_render: bool = True):
+                 use_cache: bool = True, do_render: bool = True,
+                 export_dir: Path | str | None = None,
+                 export_dtype: str = "float16", export_compress: bool = False,
+                 export_mask_source: str = "auto", workers: int = 0):
         self.params = params or Params()
         self.out_root = Path(out_root) if out_root else None
         self.use_cache = use_cache
         self.do_render = do_render
+        # 并行度：0=自动（留一半核，最多 6）；1=完全串行（调试用）
+        self.workers = max(0, int(workers))
+        # 训练数据导出：给了目录就每个阵多存一个 npz（见 sonar/export.py）
+        self.export_dir = Path(export_dir) if export_dir else None
+        self.export_opts = {"dtype": export_dtype, "compress": export_compress,
+                            "mask_source": export_mask_source}
+        self.export_manifest: str | None = None
+        self.export_summary: str | None = None
         self.datasets: list[data_mod.Dataset] = []
         self.results: list[DatasetResult] = []
         self.warnings: list[str] = []
@@ -67,6 +103,14 @@ class Batch:
         return self._cancel.is_set()
 
     # ---------------- 执行 ----------------
+    def _workers_for(self, n_task: int) -> int:
+        """
+        并行度。0 = 自动：留一半核给系统，最多 6 个进程
+        （每进程带一份 matplotlib，内存按 5 GB 可用算，6 个安全）。
+        """
+        w = self.workers if self.workers > 0 else max(1, min(6, (os.cpu_count() or 2) // 2))
+        return max(1, min(w, n_task))
+
     def run(self, on_event=None, force: bool = False) -> list[DatasetResult]:
         def emit(kind, **data):
             if on_event:
@@ -81,48 +125,122 @@ class Batch:
         n = len(self.datasets)
         emit("start", n_datasets=n)
 
-        for i, ds in enumerate(self.datasets):
+        dump = None
+        if self.export_dir is not None:
+            from .export import TrainDump
+            dump = TrainDump(self.export_dir, **self.export_opts)
+            # 导出要的是"算的时候顺带存"，缓存命中等于没算过，拿不到数组
+            if self.use_cache and not force:
+                self.warnings.append("已开启训练数据导出：本次忽略缓存，全部重算")
+
+        # 缓存判定统一在父进程做：命中就不必派给子进程，也不会每进程各读一遍
+        fp = self.params.fingerprint()
+        todo: list[tuple[int, data_mod.Dataset, Path]] = []
+        done_by_i: dict[int, DatasetResult] = {}
+
+        try:
+            for i, ds in enumerate(self.datasets):
+                if self._cancel.is_set():
+                    break
+                emit("dataset_start", i=i, name=ds.name, total=n)
+                if self.use_cache and not force and dump is None:
+                    hit = self.cache.get(ds.key(), fp)
+                    if hit is not None:
+                        hit.cached = True
+                        done_by_i[i] = hit
+                        emit("dataset_done", i=i, n_done=len(done_by_i),
+                             total=n, result=hit, elapsed=hit.elapsed)
+                        continue
+                todo.append((i, ds, self.out_root / self._dir_for(ds)))
+
+            w = self._workers_for(len(todo)) if dump is None else 1
+            if w > 1 and len(todo) > 1:
+                emit("parallel", workers=w, n_task=len(todo))
+                self._run_parallel(todo, w, emit, done_by_i)
+            else:
+                self._run_serial(todo, emit, done_by_i, dump)
+        finally:
+            # 中途被取消也要写 manifest，否则已经落盘的 npz 没有索引就是废数据
+            if dump is not None:
+                self.export_manifest = str(dump.close(self.params.as_dict()))
+                self.export_summary = dump.summary()
+            from .core import preprocess
+            preprocess.set_median_threads(0)          # 恢复自动，别把预算泄漏到下一批
+
+        self.results = [done_by_i[i] for i in sorted(done_by_i)]
+        self.wall_time = time.time() - t0
+        xlsx, csvp = self.write_reports()
+        emit("done", results=self.results, xlsx=str(xlsx) if xlsx else None,
+             csv=str(csvp) if csvp else None,
+             elapsed=time.time() - t0, cancelled=self._cancel.is_set(),
+             export=getattr(self, "export_summary", None))
+        return self.results
+
+    def _run_serial(self, todo, emit, done_by_i, dump):
+        """单进程：逐组跑，保留到"阵"级的进度事件。"""
+        n = len(self.datasets)
+        for i, ds, out_dir in todo:
             if self._cancel.is_set():
                 break
             name = ds.name
-            emit("dataset_start", i=i, name=name, total=n)
-            fp = self.params.fingerprint()
-
-            # 缓存命中：数据文件与参数都没变
-            if self.use_cache and not force:
-                hit = self.cache.get(ds.key(), fp)
-                if hit is not None:
-                    hit.cached = True
-                    self.results.append(hit)
-                    emit("dataset_done", i=i, result=hit, elapsed=hit.elapsed)
-                    continue
-
-            out_dir = self.out_root / self._dir_for(ds)
             try:
                 res = process_dataset(
                     ds, self.params, out_dir, do_render=self.do_render,
                     progress=lambda d, t, st, msg, i=i: emit(
-                        "dataset_case", i=i, name=name, case=msg, n_tracks=None))
+                        "dataset_case", i=i, name=name, case=msg, n_tracks=None),
+                    dump=dump)
             except Exception as e:                      # 兜底：绝不让整批挂掉
-                res = DatasetResult(key=ds.key(), name=name, root=str(ds.root),
-                                    error=f"{type(e).__name__}: {e}")
-                res.issues.append({"level": "error", "text": res.error})
+                res = _failed(ds, e)
 
             # 单阵级的轨迹条数回填（engine 只在消息里给，这里补一次结构化事件）
             for c in res.cases:
                 emit("dataset_case", i=i, name=name, case=c.name, n_tracks=c.n_final)
 
-            self.results.append(res)
+            done_by_i[i] = res
             if not res.error:
                 self.cache.put(res)
-            emit("dataset_done", i=i, result=res, elapsed=res.elapsed)
+            emit("dataset_done", i=i, n_done=len(done_by_i), total=n,
+                 result=res, elapsed=res.elapsed)
 
-        self.wall_time = time.time() - t0
-        xlsx, csvp = self.write_reports()
-        emit("done", results=self.results, xlsx=str(xlsx) if xlsx else None,
-             csv=str(csvp) if csvp else None,
-             elapsed=time.time() - t0, cancelled=self._cancel.is_set())
-        return self.results
+    def _run_parallel(self, todo, workers, emit, done_by_i):
+        """
+        多进程：一组数据一个任务。阵与阵之间没有共享状态，唯一的共享是磁盘，
+        而每组的输出目录互不相同（_dir_for 已去重），所以不需要任何锁。
+        """
+        import multiprocessing as mp
+        from concurrent.futures import ProcessPoolExecutor, as_completed
+
+        from .core import preprocess
+
+        n = len(self.datasets)
+        # 线程预算按"总核数 / 进程数"给，别让 6×6 个线程在 12 个核上互相踩
+        preprocess.set_median_threads(max(1, min(4, (os.cpu_count() or 2) // workers)))
+
+        ctx = mp.get_context("spawn")                   # Windows 只有 spawn；入口都有 __main__ 保护
+        ex = ProcessPoolExecutor(max_workers=workers, mp_context=ctx)
+        try:
+            futs = {ex.submit(_worker_run, (ds, self.params, str(out_dir), self.do_render)): i
+                    for i, ds, out_dir in todo}
+            for fut in as_completed(futs):
+                if self._cancel.is_set():
+                    ex.shutdown(wait=False, cancel_futures=True)
+                    break
+                i = futs[fut]
+                ds = self.datasets[i]
+                try:
+                    res = fut.result()
+                except Exception as e:                  # 子进程崩了也不能拖垮整批
+                    res = _failed(ds, e)
+                done_by_i[i] = res
+                if not res.error:
+                    self.cache.put(res)
+                emit("dataset_case", i=i, name=ds.name,
+                     case=f"{len(res.cases)} 阵完成", n_tracks=res.n_tracks)
+                emit("dataset_done", i=i, n_done=len(done_by_i), total=n,
+                     result=res, elapsed=res.elapsed)
+        finally:
+            ex.shutdown(wait=not self._cancel.is_set(), cancel_futures=True)
+
 
     # ---------------- 产物 ----------------
     def _dir_for(self, ds) -> str:
@@ -144,17 +262,17 @@ class Batch:
         return base
 
     def write_reports(self):
-        """写台账。放在这里而不是 report 层，因为要决定文件放哪。"""
+        """写输出报告。放在这里而不是 report 层，因为要决定文件放哪。"""
         if not self.results or self.out_root is None:
             return None, None
         from .report import write_csv, write_workbook
         name = self.out_root.name.replace("分析输出_", "") or "批次"
         try:
-            xlsx = write_workbook(self.results, self.out_root / "批次台账.xlsx",
+            xlsx = write_workbook(self.results, self.out_root / "输出报告.xlsx",
                                   batch_name=name, params=self.params)
         except Exception as e:
             xlsx = None
-            self.warnings.append(f"Excel 台账写入失败：{e}")
+            self.warnings.append(f"Excel 输出报告写入失败：{e}")
         try:
             csvp = write_csv(self.results, self.out_root / "report.csv")
         except Exception:
@@ -183,6 +301,8 @@ class Batch:
                          f"虚警 {vs['n_fp']} 条　漏检 {vs['n_miss']} 艘")
         if self.warnings:
             lines.append("扫描提示：" + "；".join(self.warnings[:3]))
+        if self.export_summary:
+            lines.append(self.export_summary)
         return "\n".join(lines)
 
 

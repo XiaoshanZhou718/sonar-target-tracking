@@ -33,10 +33,28 @@ def main(argv=None) -> int:
     ap.add_argument("--force", action="store_true", help="忽略缓存，全部重算")
     ap.add_argument("--no-render", action="store_true", help="不画三栏图，只算指标")
     ap.add_argument("--no-cache", action="store_true", help="不读写缓存")
+    ap.add_argument("--export-train", default=None, metavar="目录",
+                    help="额外导出训练数据包：每阵一个 npz（X/S/mask/轨迹）+ manifest.json；"
+                         "写 auto 则放到输出目录下的 训练数据/")
+    ap.add_argument("--export-fp32", action="store_true",
+                    help="训练数据用 float32 存（默认 float16，体积减半，精度足够训练）")
+    ap.add_argument("--mask-source", choices=["auto", "labels", "truth"], default="auto",
+                    help="训练标签用哪来的：auto=有 labels 就用；truth=强制用真值表现算"
+                         "（labels 里混了杂波标注时会用这个）")
+    ap.add_argument("--workers", type=int, default=0, metavar="N",
+                    help="并行进程数。0=自动（留一半核，最多 6），1=串行")
+    ap.add_argument("--export-compress", action="store_true",
+                    help="训练数据压缩存储（体积小，写入变慢）")
     args = ap.parse_args(argv)
 
     p: Params = preset_params(args.preset)
-    b = Batch(p, args.out, use_cache=not args.no_cache, do_render=not args.no_render)
+    # auto：跟着输出目录走，报告图和训练集在同一层，拷一个文件夹就够
+    auto_train = bool(args.export_train) and args.export_train.strip().lower() in ("auto", "默认")
+    b = Batch(p, args.out, use_cache=not args.no_cache, do_render=not args.no_render,
+              export_dir=None if auto_train else (args.export_train or None),
+              export_dtype="float32" if args.export_fp32 else "float16",
+              export_compress=args.export_compress,
+              export_mask_source=args.mask_source, workers=args.workers)
 
     print("扫描输入 …")
     ds = b.prepare(args.inputs)
@@ -45,6 +63,9 @@ def main(argv=None) -> int:
         for w in b.warnings:
             print("  !", w)
         return 2
+
+    if auto_train:
+        b.export_dir = b.out_root / "训练数据"
 
     print(f"找到 {len(ds)} 组：")
     for d in ds:
@@ -57,7 +78,10 @@ def main(argv=None) -> int:
     last = [0.0]
 
     def on_event(kind, d):
-        if kind == "dataset_start":
+        if kind == "parallel":
+            print(f"\n并行：{d['workers']} 个进程处理 {d['n_task']} 组"
+                  f"（每组独立输出目录，结果与串行逐位相同）")
+        elif kind == "dataset_start":
             print(f"\n[{d['i']+1}/{d['total']}] {d['name']}")
         elif kind == "dataset_case" and d.get("n_tracks") is not None:
             print(f"    {d['name']} · {d['case']}  →  {d['n_tracks']} 条轨迹")
@@ -77,14 +101,19 @@ def main(argv=None) -> int:
                              f"　虚警 {vs['n_fp']}")
                 print(f"    完成 {len(r.cases)} 阵 / {r.n_tracks} 条 / "
                       f"{r.elapsed:.1f}s {tag}{extra}")
+            # 并行时完成顺序是乱的，进度条按"已完成组数"走
+            k = d.get("n_done", d["i"] + 1)
             el = time.time() - t0
-            print(f"    进度 [{_bar((d['i']+1)/max(len(ds),1))}] {d['i']+1}/{len(ds)}  已用 {el:.0f}s")
+            print(f"    进度 [{_bar(k/max(len(ds),1))}] {k}/{len(ds)}  已用 {el:.0f}s")
 
     b.run(on_event)
     print("\n" + "=" * 60)
     print(b.summary())
     print(f"输出：{b.out_root}")
-    print(f"台账：{b.out_root / '批次台账.xlsx'}")
+    print(f"输出报告：{b.out_root / '输出报告.xlsx'}")
+    if b.export_manifest:
+        print(f"训练数据：{Path(b.export_manifest).parent}")
+        print(f"  索引：{b.export_manifest}")
     return 0 if all(not r.error for r in b.results) else 1
 
 

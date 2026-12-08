@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-汇报层 —— 把结构化结果写成 Excel 台账。
+汇报层 —— 把结构化结果写成 Excel 输出报告。
 
 六个工作表，对应六种看数据的方式
     批次概览   一眼看这批有没有问题（按组一行）
@@ -91,7 +91,7 @@ def write_workbook(results, path, batch_name: str = "", params=None) -> Path:
                  "计数一致", "一致阵数", "轨迹数", "严重", "提示", "耗时(s)", "状态", "输出目录"],
                 [20, 26, 6, 16, 11, 11, 10, 10, 8, 6, 6, 9, 8, 24], first=True)
     ws.insert_rows(1, 5)
-    ws["A1"] = f"声呐弱目标轨迹提取 · 批次台账"
+    ws["A1"] = f"声呐弱目标轨迹提取 · 输出报告"
     ws["A1"].font = TITLE_FONT
     ws["A2"] = f"批次：{batch_name or '未命名'}　　生成时间：{_dt.datetime.now():%Y-%m-%d %H:%M}"
     ws["A2"].font = NOTE_FONT

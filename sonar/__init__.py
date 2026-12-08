@@ -11,7 +11,7 @@ sonar —— 声呐弱目标轨迹提取系统
     调度    batch.py        任务队列、进度事件、失败隔离、断点续跑
     处理    engine.py       单阵流程 + 结果缓存
             verify.py       场景参考答案 vs 系统检出
-            report.py       Excel 台账、CSV
+            report.py       Excel 输出报告、CSV
     算法    core/           读取 · 显著度 · 检测 · 关联 · 剔除 · 评估
             viz/            三栏图渲染
     基础    config.py       参数、预设、缓存版本号

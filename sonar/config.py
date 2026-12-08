@@ -8,7 +8,7 @@ from dataclasses import asdict, dataclass, field, fields
 
 # 算法或核对口径的版本号。改了 sonar/core / sonar/viz / sonar/verify 里任何
 # 影响结果的逻辑，就把这个数 +1 —— 旧缓存会自动失效，不会被当成"已算过"复用。
-CACHE_VERSION = 3
+CACHE_VERSION = 4
 
 
 @dataclass

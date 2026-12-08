@@ -26,6 +26,9 @@ from matplotlib import rcParams
 
 from .. import core as sc
 
+# 每批只标定一次的版式边距：{栏数: dict(left/right/bottom/top/wspace/hspace)}
+_LAYOUT_CACHE: dict[int, dict] = {}
+
 # 中文字体按平台依次回退：Windows 上没有 SimHei 就用雅黑，macOS 用苹方，
 # Linux / 容器里用 Noto 或文泉驿（Docker 镜像装的是 fonts-wqy-zenhei）。
 # matplotlib 3.6+ 支持按字符逐个回退，所以这个列表里的字体不必全部存在。
@@ -115,6 +118,11 @@ def plot_case(name, X, S, tracks, truth_col, names, out_path, mode=None, meta=No
              [f"T{i+1}" for i in range(len(tracks))]
     n_panel = 4 if (mode == "facet" and max_panels >= 4) else 3
     fig, axes = plt.subplots(n_panel, 1, figsize=(13.5, 3.3 * n_panel), dpi=130)
+    # 复用上一次标定好的边距：必须在 fig.colorbar() 之前设好，
+    # 因为 colorbar 是按住当时那个轴的框来定位的。
+    pars = _LAYOUT_CACHE.get(n_panel)
+    if pars is not None:
+        fig.subplots_adjust(**pars)
 
     # ---- ① 原始强度图 ----
     ax = axes[0]
@@ -215,8 +223,28 @@ def plot_case(name, X, S, tracks, truth_col, names, out_path, mode=None, meta=No
         ax.set_ylabel("时间 / s", fontsize=9)
 
     fig.suptitle(f"{name}　测线显著度与轨迹提取", fontsize=14, y=0.995)
-    fig.tight_layout()
-    fig.savefig(out_path, bbox_inches="tight", facecolor="white")
+    # 版式：tight_layout() 每张图都要把所有轴、所有文字重新排一遍（实测 ~150 ms），
+    # savefig(bbox_inches="tight") 再为了量裁剪范围整画一遍（~70 ms）。
+    # 但三栏/四栏的边距其实是稳定的（字体、标题高度、刻度宽度每次都一样），
+    # 所以每批里只用第一张图跑一次 tight_layout，把结论记进 _LAYOUT_CACHE，
+    # 后面的图在加 colorbar 之前（见上方 subplots 后那几行）直接套用。
+    if pars is None:
+        fig.tight_layout()
+        sp = fig.subplotpars
+        _LAYOUT_CACHE[n_panel] = dict(left=sp.left, right=sp.right, bottom=sp.bottom,
+                                      top=sp.top, wspace=sp.wspace, hspace=sp.hspace)
+
+    # 各栏横轴必须等宽，否则同一方位列在上下两栏里不落在同一条竖线上，没法对着看：
+    # ①② 右侧挂了 colorbar，轴框被切掉一块；③（以及 facet 的④）没有 colorbar，
+    # 会一直顶到最右边，比上面多伸出一截。这里把后几栏统一收成前两栏中较窄的那个宽度，
+    # 左边界保持不动 —— 空出来的那块正好是 colorbar 的位置。
+    _w = min(axes[0].get_position().width, axes[1].get_position().width)
+    for _ax in axes[2:]:
+        _p = _ax.get_position()
+        if abs(_p.width - _w) > 1e-6:
+            _ax.set_position([_p.x0, _p.y0, _w, _p.height])
+
+    fig.savefig(out_path, facecolor="white")
     plt.close(fig)
     return mode, info, labels
 

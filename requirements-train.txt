@@ -1,0 +1,7 @@
+# 训练脚本的额外依赖（主程序不需要这些）
+# 主程序只依赖 requirements.txt 里那几个，装完就能跑分析；训练才需要 torch。
+#   pip install -r requirements-train.txt
+torch>=2.0
+segmentation-models-pytorch>=0.3
+tqdm>=4.60
+numpy>=1.23

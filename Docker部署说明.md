@@ -4,7 +4,7 @@
 
 | | 说明 |
 |---|---|
-| ✅ 能 | 批量处理数据（`python -m sonar.cli`）、出三栏图、写 Excel 台账、数量核对 |
+| ✅ 能 | 批量处理数据（`python -m sonar.cli`）、出三栏图、写 Excel 输出报告、数量核对 |
 | ❌ 不能 | 图形界面（`3-处理系统.bat`）、人工复核窗口（`2-人工复核.bat`） |
 
 原因：这两个功能基于 tkinter，需要桌面环境。容器里没有显示器，强行要界面得装 X server，成本远高于直接在 Windows 上双击 bat。
@@ -33,7 +33,7 @@ docker build -t sonar-cli .
 docker run --rm -v /home/你的数据:/data sonar-cli
 ```
 
-结果写在宿主机上、数据目录旁边的 `输出_xxx` 文件夹里，图和台账都在。
+结果写在宿主机上、数据目录旁边的 `输出_xxx` 文件夹里，图和输出报告都在。
 
 ### 换成 Windows 路径（PowerShell）
 

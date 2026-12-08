@@ -204,11 +204,18 @@ def _fmt_err(v) -> str:
 # ------------------------------------------------------------------ 单阵处理
 
 def _slim(tr: dict) -> dict:
-    """轨迹转 JSON 友好格式，只留报告与复核需要的字段。"""
+    """轨迹转 JSON 友好格式，只留报告与复核需要的字段。
+
+    s 是每一帧的显著度（σ），报告里不用它，但复核窗口要靠它判断
+    "这条线是真的还是在噪声里漂"，所以一并留下（压到 2 位小数省体积）。
+    """
     q = tr.get("quality", {}) or {}
+    t = [int(x) for x in tr["t"]]
+    s = tr.get("s")
     return {
-        "t": [int(x) for x in tr["t"]],
+        "t": t,
         "c": [round(float(x), 3) for x in tr["c"]],
+        "s": [round(float(x), 2) for x in np.asarray(s, float)[:len(t)]] if s is not None else [],
         "quality": {"width_med": round(float(q.get("width_med", 0)), 2),
                     "frac_wide": round(float(q.get("frac_wide", 0)), 3),
                     "contrast": round(float(q.get("contrast", 0)), 2)},
@@ -217,7 +224,9 @@ def _slim(tr: dict) -> dict:
 
 def _process_case(name: str, idx: int, X: np.ndarray, truth_col, names, p: Params,
                   corr_drop: list, out_png: Path | None, do_render: bool,
-                  progress=None, ref: dict | None = None) -> CaseResult:
+                  progress=None, ref: dict | None = None,
+                  mask_px=None, dump=None, dataset: str = "", dataset_key: str = "",
+                  angle_step: float = 0.5, block_dur: float = 1.0) -> CaseResult:
     t0 = time.time()
     cr = CaseResult(name=name, idx=idx, n_t=X.shape[0], n_ang=X.shape[1])
 
@@ -305,22 +314,40 @@ def _process_case(name: str, idx: int, X: np.ndarray, truth_col, names, p: Param
         progress(1.0, f"{name}：{cr.n_final} 条轨迹")
 
     cr.elapsed = time.time() - t0
+
+    # 训练数据落盘放在最后：此时 tracks 已过完四道剔除和人工校正，
+    # 存下来的就是"系统最终认可的东西"，不会把已剔除的伪轨迹当成标签。
+    if dump is not None:
+        dump.add(dataset=dataset or name, case=name, X=X, S=S, sig=sig,
+                 mask=mask_px, truth_col=truth_col, names=names,
+                 tracks=tracks, labels=cr.labels,
+                 angle_step=angle_step, block_dur=block_dur,
+                 params=p.as_dict(), dataset_key=dataset_key, elapsed=cr.elapsed)
+
     return cr
 
 
 # ------------------------------------------------------------------ 数据集处理
 
 def process_dataset(ds, p: Params, out_dir: Path, do_render: bool = True,
-                    progress=None) -> DatasetResult:
+                    progress=None, dump=None) -> DatasetResult:
     """
     跑一个数据集。progress(done, total, stage, msg) 由上层决定怎么显示；
     这里只保证 stage ∈ {load, case, render, done}，不会中断。
+
+    dump 给一个 sonar.export.TrainDump 时，额外把每个阵的 X/S/mask/轨迹
+    存成训练数据包（见 sonar/export.py）。不给就完全不产生额外开销。
     """
     from . import data as data_mod
 
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.time()
+
+    # 训练数据包里的分组名：用输出子目录名，和成图目录保持一致。
+    # 不能直接用 ds.name —— 同一批里十几个包都叫 spectrum_terrain.npz 是常态，
+    # 拿 stem 当目录名会让后一组的 阵1.npz 覆盖掉前一组的（batch._dir_for 已去重）。
+    ds_label = out_dir.name or ds.name
     res = DatasetResult(key=ds.key(), name=ds.name, root=str(ds.root),
                         params=p.as_dict(), out_dir=str(out_dir))
 
@@ -343,6 +370,8 @@ def process_dataset(ds, p: Params, out_dir: Path, do_render: bool = True,
     if ds.spectrum is not None:
         cases, meta = sc.load_npz_dataset(str(ds.spectrum))
         truth, names = (sc.load_truth(str(ds.truth)) if ds.truth else ({}, []))
+        # 像素级标签（仿真方按可分辨性标的）；没有就由真值列现算，见 export.mask_from_truth
+        px_labels = sc.load_labels(str(ds.labels)) if ds.labels else {}
         idxs = sorted(cases)
         total = len(idxs) + len(ds.pngs)
         tick(0, total, "load", f"{ds.name}：{len(idxs)} 个阵，{meta['angle_step']}°/列")
@@ -356,7 +385,11 @@ def process_dataset(ds, p: Params, out_dir: Path, do_render: bool = True,
                 cr = _process_case(name, i, X, truth.get(i), names, p,
                                    drops.get(name, {}).get("drop", []),
                                    out_dir / f"{name}.png", do_render,
-                                   progress=lambda f, m: None, ref=ds.ref)
+                                   progress=lambda f, m: None, ref=ds.ref,
+                                   mask_px=px_labels.get(i), dump=dump,
+                                   dataset=ds_label, dataset_key=ds.key(),
+                                   angle_step=meta.get("angle_step", 0.5),
+                                   block_dur=meta.get("block_dur", 1.0))
                 res.cases.append(cr)
                 tick(n + 1, total, "render", f"{name} 完成：{cr.n_final} 条")
             except Exception as e:
@@ -381,7 +414,9 @@ def process_dataset(ds, p: Params, out_dir: Path, do_render: bool = True,
             cr = _process_case(name if ds.spectrum is None else f"{name}(png)",
                                900 + n, X, None, [], pp,
                                drops.get(name, {}).get("drop", []),
-                               out_dir / f"{name}.png", do_render)
+                               out_dir / f"{name}.png", do_render,
+                               mask_px=None, dump=dump,
+                               dataset=ds_label, dataset_key=ds.key())
             cr.warnings.append(f"PNG 输入：色表误差 {np.median(err):.1f}，"
                                f"饱和 {sat.mean():.1%}，精度低于原始 npz")
             res.cases.append(cr)

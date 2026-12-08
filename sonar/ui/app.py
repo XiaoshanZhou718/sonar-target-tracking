@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-控制台 —— 拖文件夹进来，看进度，点结果看图，出 Excel 台账。
+控制台 —— 拖文件夹进来，看进度，点结果看图，出 Excel 输出报告。
 
 线程模型
     计算在后台线程，通过 queue 把事件送回主线程刷新界面；
@@ -112,7 +112,7 @@ class App(_Base):
         head = ttk.Frame(self, padding=(16, 12, 16, 8))
         head.pack(fill="x")
         ttk.Label(head, text="声呐弱目标轨迹提取", style="Title.TLabel").pack(side="left")
-        ttk.Label(head, text="批处理 · 伪迹自动剔除 · Excel 台账",
+        ttk.Label(head, text="批处理 · 伪迹自动剔除 · Excel 输出报告",
                   style="Muted.TLabel").pack(side="left", padx=(10, 0), pady=(4, 0))
 
         # ---------- 工具栏 ----------
@@ -134,6 +134,19 @@ class App(_Base):
 
         ttk.Button(bar, text="参数…", style="Ghost.TButton",
                    command=self.open_params).pack(side="left", padx=(8, 0))
+
+        # 报告图（给人看）和训练数据包（给 U-Net）同一次计算里一起出，
+        # 勾上只是多写几个 npz，不额外跑一遍。
+        self.export_var = tk.BooleanVar(value=False)
+        tk.Checkbutton(bar, text="同时导出训练数据", variable=self.export_var,
+                       bg=BG, fg=MUTED, activebackground=BG, activeforeground=INK,
+                       selectcolor=CARD, font=FONT_S, bd=0, highlightthickness=0
+                       ).pack(side="left", padx=(14, 0))
+        # 勾选只对"下一次开始处理"生效；跑完再勾不会补出数据，说清楚免得白等
+        try:
+            self.export_var.trace_add("write", self._on_export_toggle)
+        except Exception:
+            pass
 
         self.btn_start = ttk.Button(bar, text="开始处理", style="Accent.TButton",
                                     command=self.start)
@@ -396,6 +409,9 @@ class App(_Base):
         self.batch = Batch(self.params, out, use_cache=True, do_render=True)
         self.batch.prepare(self.inputs)
         self.out_root = self.batch.out_root
+        if self.export_var.get():
+            # 放在输出目录下，和成图、输出报告一起拷走就行
+            self.batch.export_dir = self.out_root / "训练数据"
 
         self.results = []
         self.btn_start.config(state="disabled")
@@ -411,6 +427,8 @@ class App(_Base):
         self._log(f"开始处理 {len(self.datasets)} 组数据")
         self._log(f"参数：{self.params.label()}", "dim")
         self._log(f"输出：{self.out_root}", "dim")
+        if self.export_var.get():
+            self._log(f"训练数据：{self.out_root / '训练数据'}（本次忽略缓存重算）", "dim")
 
         self.thread = threading.Thread(target=self._work, daemon=True)
         self.thread.start()
@@ -447,6 +465,10 @@ class App(_Base):
             self.pb["maximum"] = max(n, 1)
             self._log(f"共 {n} 组待处理")
 
+        elif kind == "parallel":
+            self._log(f"并行：{d['workers']} 个进程跑 {d['n_task']} 组"
+                      f"（各组输出目录独立，结果与串行完全一致）", "dim")
+
         elif kind == "dataset_start":
             i = d["i"]
             if self.tree.exists(str(i)):
@@ -472,8 +494,10 @@ class App(_Base):
                 vals = list(self.tree.item(str(i))["values"])
                 vals[2] = st
                 self.tree.item(str(i), values=vals, tags=tag)
-            self.pb["value"] = i + 1
-            pct = (i + 1) / max(d.get("total", len(self.datasets)), 1)
+            # 并行时完成顺序是乱的，进度按"已完成组数"走，不能按 i+1
+            k = d.get("n_done", i + 1)
+            self.pb["value"] = k
+            pct = k / max(d.get("total", len(self.datasets)), 1)
             self.pct.config(text=f"{pct:.0%}")
             if r.error:
                 self._log(f"  [失败] {r.error}", "err")
@@ -528,7 +552,9 @@ class App(_Base):
         self._log("-" * 46, "dim")
         self._log(f"全部完成，耗时 {sec:.0f}s", "ok")
         if xlsx:
-            self._log(f"台账：{xlsx}", "ok")
+            self._log(f"输出报告：{xlsx}", "ok")
+        if d.get("export"):
+            self._log(d["export"], "ok")
         if d.get("cancelled"):
             self._log("已按停止请求提前结束", "warn")
         for r in self.results:
@@ -722,6 +748,14 @@ class App(_Base):
         self.log.insert("end", text + "\n", tag or ())
         self.log.see("end")
         self.log.configure(state="disabled")
+
+    def _on_export_toggle(self, *_):
+        """勾选/取消时提示一句：这个开关只对下一次开始处理生效。"""
+        if self.export_var.get():
+            self._log("已勾选「同时导出训练数据」：点『开始处理』后，"
+                      "训练数据会写在 输出目录\\训练数据\\ 里", "dim")
+        else:
+            self._log("已取消导出训练数据", "dim")
 
 
 def run():
