@@ -17,6 +17,7 @@ from pathlib import Path
 import numpy as np
 
 from . import core as sc
+from . import unet_guard as ug
 from . import verify as verify_mod
 from . import viz as sv
 from .config import Params, for_png
@@ -35,6 +36,8 @@ class CaseResult:
     n_auto: int = 0            # 自动剔除（伪迹）条数
     n_ghost: int = 0           # 伴生脊线剔除条数
     n_clutter: int = 0         # 宽混响脊剔除条数
+    n_unet_add: int = 0        # U-Net 补回的峰（pre）
+    n_unet_drop: int = 0       # U-Net 判为假轨迹剔除条数（post）
     n_manual: int = 0          # 人工删除条数
     n_final: int = 0           # 最终出图条数
     peaks_per_frame: float = 0.0
@@ -55,6 +58,7 @@ class CaseResult:
             "name": self.name, "idx": self.idx, "n_t": self.n_t, "n_ang": self.n_ang,
             "n_linked": self.n_linked, "n_auto": self.n_auto,
             "n_ghost": self.n_ghost, "n_clutter": self.n_clutter,
+            "n_unet_add": self.n_unet_add, "n_unet_drop": self.n_unet_drop,
             "n_manual": self.n_manual, "n_final": self.n_final,
             "peaks_per_frame": round(self.peaks_per_frame, 2),
             "noise_sigma": self.noise_sigma,
@@ -233,7 +237,20 @@ def _process_case(name: str, idx: int, X: np.ndarray, truth_col, names, p: Param
     S, R, sig = sc.saliency(X, bg_w=p.bg_w, t_smooth=p.t_smooth)
     cr.noise_sigma = float(np.median(sig))
 
+    # 模型概率：只算一次，pre（补峰）和 post（筛轨迹）共用
+    prob = None
+    if p.unet_ckpt:
+        try:
+            prob = ug.prob_map(p.unet_ckpt, S, X, sig)
+        except Exception as e:
+            # 模型挂了不能连累主流程：退回纯规则，把原因记进警告
+            cr.warnings.append(f"U-Net 推理失败，本次退回纯规则：{e}")
+
     peaks = sc.detect_peaks(S, thr=p.thr, min_sep=p.min_sep)
+    if prob is not None and p.unet_mode in ("pre", "both"):
+        peaks, cr.n_unet_add = ug.add_peaks(
+            S, peaks, prob, thr_low=p.unet_thr_low,
+            min_sep=p.min_sep, prob_thr=p.unet_thr)
     cr.peaks_per_frame = float(np.mean([len(q[0]) for q in peaks])) if peaks else 0.0
 
     linked = sc.link_tracks(peaks, X.shape[1], gate=p.gate,
@@ -255,6 +272,12 @@ def _process_case(name: str, idx: int, X: np.ndarray, truth_col, names, p: Param
     tracks, clutter_drop = sc.filter_wide_clutter(
         tracks, max_w=p.max_width, max_con=p.max_width_con)
     cr.n_clutter = len(clutter_drop)
+
+    # 模型判据：模型不认的轨迹当假线剔掉（放在规则剔除之后、人工修正之前，
+    # 这样报告里的"自动剔除"计数仍然是规则系统的口径）
+    if prob is not None and p.unet_mode in ("post", "both"):
+        tracks, unet_drop = ug.filter_tracks(tracks, prob, p.unet_thr, p.unet_cov)
+        cr.n_unet_drop = len(unet_drop)
 
     tracks, manual_drop = apply_corrections(tracks, corr_drop or [], X.shape[1])
     cr.n_manual = len(manual_drop)

@@ -39,8 +39,7 @@ import numpy as np
 
 from . import core as sc
 from . import viz as sv
-from .review import (apply_corrections, load_corrections, save_corrections,
-                          TrackReviewer)
+from .review import apply_corrections, load_corrections, TrackReviewer
 
 DEFAULTS = dict(thr=6.0, min_sep=3, bg_w=81, t_smooth=5,
                 gate=5.0, max_gap=12, min_len=40, min_frac_wide=0.6)

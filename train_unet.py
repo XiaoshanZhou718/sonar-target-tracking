@@ -82,26 +82,11 @@ def build_input(c: dict, channels: str) -> np.ndarray:
     """
     把一整个阵变成 (C, T, A) 的浮点输入。
 
-    通道含义：
-      s  显著度本身（逐行 σ 倍数，log 压缩）
-      p  时间积分后的显著度 —— 一条脊线能撑住十几帧是真目标，
-         一两帧就散的是杂波。单看 s 两者一模一样，加了 p 才分得开
-      r  残差 z 分数（保留 s 里被 clip 掉的谷）
+    真正的实现在 sonar/unet_input.py —— 主流程推理（sonar/unet_guard.py）
+    也调那一份，保证训练和推理的输入口径永远一致。这里只做字典取值。
     """
-    S = c["S"]
-    ch = [np.log10(np.clip(S, 1.0, None)) / 3.0]
-    if "p" in channels:
-        from scipy.ndimage import uniform_filter
-        # 时间窗 15 帧、方位窗 5 列：目标约 0.3 列/帧漂移，15 帧漂 5 列刚好盖住；
-        # 方位轴是环形的用 wrap，时间轴用 nearest
-        P = uniform_filter(S, size=(15, 5), mode=("nearest", "wrap"))
-        ch.append(np.log10(np.clip(P, 1.0, None)) / 3.0)
-    if "r" in channels and c["X"] is not None:
-        # 残差 z 分数：保留 S 里被 clip 掉的负残差（谷），量级压到和上面接近
-        R = c["X"] - np.median(c["X"], axis=1, keepdims=True)
-        sig = np.maximum(c["sig"], 1e-9)[:, None]
-        ch.append(np.clip(R / sig, -6.0, 60.0) / 20.0)
-    return np.stack(ch).astype(np.float32)
+    from sonar.unet_input import build_input as _build
+    return _build(c["S"], c.get("X"), c.get("sig"), channels)
 
 
 class PatchSet(Dataset):
@@ -111,7 +96,7 @@ class PatchSet(Dataset):
 
     patch 可以是长条：patch=时间方向边长，patch_a=方位方向边长（不给则同 patch）。
     杂波和目标单帧上长得一样，只有"在时间上连续"这一个区别，所以时间方向
-    给足长度很关键，见 训练说明.md 第 5 节。
+    给足长度很关键，见 U-Net训练系统说明.md 第 3.5 节。
     """
 
     def __init__(self, cases: list[dict], channels: str, patch: int = 64,

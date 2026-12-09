@@ -13,7 +13,6 @@ import queue
 import subprocess
 import sys
 import threading
-import time
 from pathlib import Path
 
 import tkinter as tk
@@ -24,22 +23,8 @@ from PIL import Image, ImageTk
 from .. import data as data_mod
 from ..batch import Batch
 from ..config import PRESETS, Params, preset_params
-
-BG = "#F4F5F7"
-CARD = "#FFFFFF"
-INK = "#1F2328"
-MUTED = "#6B7280"
-LINE = "#DDE1E6"
-ACCENT = "#1F4E79"
-ACCENT_HI = "#2C6EA8"
-GREEN = "#2B8A3E"
-AMBER = "#A16207"
-RED = "#C92A2A"
-
-FONT = ("Microsoft YaHei UI", 9)
-FONT_B = ("Microsoft YaHei UI", 9, "bold")
-FONT_T = ("Microsoft YaHei UI", 11, "bold")
-FONT_S = ("Microsoft YaHei UI", 8)
+from .theme import (ACCENT, ACCENT_HI, AMBER, BG, CARD, FONT, FONT_B, FONT_S,
+                    FONT_T, GREEN, INK, LINE, MUTED, RED)
 
 # 拖拽需要 TkinterDnD.Tk 作基类；没有这个库就退回普通 Tk（功能仍在，只是不能拖）
 try:
@@ -50,11 +35,12 @@ except Exception:
 
 
 class App(_Base):
-    def __init__(self):
+    def __init__(self, initial: list[str] | None = None):
         super().__init__()
         self.title("声呐弱目标轨迹提取 · 批处理控制台")
-        self.geometry("1240x800")
-        self.minsize(1040, 680)
+        # 高度给到 880：模型训练页有四步 + 日志 + 进度，800 会把底部进度条挤出可视区
+        self.geometry("1240x880")
+        self.minsize(1060, 740)
         self.configure(bg=BG)
 
         self.inputs: list[str] = []
@@ -76,6 +62,9 @@ class App(_Base):
         self._build()
         self._bind_dnd()
         self.after(120, self._poll)
+        # 从 bat 拖进来的路径：控件建好后再塞，避免日志控件还没创建
+        if initial:
+            self.after(220, lambda: self.add_inputs(list(initial)))
 
     # ------------------------------------------------------------ 外观
     def _style(self):
@@ -147,6 +136,16 @@ class App(_Base):
             self.export_var.trace_add("write", self._on_export_toggle)
         except Exception:
             pass
+
+        # U-Net 判据：模型补漏检 + 压多报。要权重文件，没有就勾不上。
+        self.unet_var = tk.BooleanVar(value=False)
+        self.unet_chk = tk.Checkbutton(
+            bar, text="U-Net 判据", variable=self.unet_var,
+            bg=BG, fg=MUTED, activebackground=BG, activeforeground=INK,
+            selectcolor=CARD, font=FONT_S, bd=0, highlightthickness=0,
+            command=self._on_unet_toggle)
+        self.unet_chk.pack(side="left", padx=(12, 0))
+        self._sync_unet_state()
 
         self.btn_start = ttk.Button(bar, text="开始处理", style="Accent.TButton",
                                     command=self.start)
@@ -249,9 +248,17 @@ class App(_Base):
         self.log.tag_configure("err", foreground="#FF7B72")
         self.log.tag_configure("dim", foreground="#8B949E")
 
+        # --- 模型训练页 ---
+        # 原来训练和出图是两个独立批处理窗口，
+        # 并进这里：导出、训练、出图、打包都在同一页点，不用换程序。
+        from .unet_panel import UnetPanel
+        self.unet = UnetPanel(self.nb, self)
+        self.nb.add(self.unet, text="  模型训练  ")
+
         # ---------- 进度 ----------
         pf = tk.Frame(self, bg=CARD, highlightbackground=LINE, highlightthickness=1)
         pf.pack(fill="x", padx=16, pady=(0, 8))
+        self.pf = pf
         inner = tk.Frame(pf, bg=CARD)
         inner.pack(fill="x", padx=12, pady=9)
         self.pb = ttk.Progressbar(inner, mode="determinate", maximum=100)
@@ -262,6 +269,23 @@ class App(_Base):
         self.status.pack(side="left")
         self.pct = tk.Label(row, text="", bg=CARD, fg=ACCENT, font=FONT_B)
         self.pct.pack(side="right")
+
+        # 切到「模型训练」页时收起这条处理进度：那一页有自己的进度条，
+        # 两条叠在底部会让人分不清现在在跑哪件事。
+        self.nb.bind("<<NotebookTabChanged>>", self._on_tab)
+
+    def _on_tab(self, _evt=None):
+        try:
+            on_unet = self.nb.index(self.nb.select()) == 2
+        except Exception:
+            return
+        # 从「模型训练」页回来时权重可能刚训好，顺手刷新开关可用状态
+        if not on_unet:
+            self._sync_unet_state()
+        if on_unet:
+            self.pf.pack_forget()
+        elif not self.pf.winfo_ismapped():
+            self.pf.pack(fill="x", padx=16, pady=(0, 8))
 
     # ------------------------------------------------------------ 拖拽
     def _bind_dnd(self):
@@ -406,9 +430,26 @@ class App(_Base):
         out = None
         if self.out_root is not None:
             out = self.out_root
+
+        # U-Net 判据：勾上才把权重写进参数（参数指纹会变，缓存自动失效重算）
+        if self.unet_var.get():
+            ck = self._find_ckpt()
+            if ck is None:
+                messagebox.showwarning(
+                    "没有权重",
+                    "勾了「U-Net 判据」，但没找到 best_unet.pt。\n\n"
+                    "先到「模型训练」页训练一次，或把权重放到 输出目录\\models\\ 下。")
+                self.unet_var.set(False)
+                self.params = self.params.copy(unet_ckpt="")
+            else:
+                self.params = self.params.copy(unet_ckpt=str(ck))
+        else:
+            self.params = self.params.copy(unet_ckpt="")
+
         self.batch = Batch(self.params, out, use_cache=True, do_render=True)
         self.batch.prepare(self.inputs)
         self.out_root = self.batch.out_root
+        self._sync_unet_state()
         if self.export_var.get():
             # 放在输出目录下，和成图、输出报告一起拷走就行
             self.batch.export_dir = self.out_root / "训练数据"
@@ -513,6 +554,11 @@ class App(_Base):
                        f"{r.elapsed:.1f}s" + extra
                        + (f"  严重异常 {n_bad}" if n_bad else ""))
                 self._log(msg, "err" if n_bad else "ok")
+                # 挂了模型就把模型的动效说清楚：补了几个峰、剔了几条线
+                if self.params.unet_ckpt:
+                    na = sum(getattr(c, "n_unet_add", 0) for c in r.cases)
+                    nd = sum(getattr(c, "n_unet_drop", 0) for c in r.cases)
+                    self._log(f"    U-Net：补峰 {na} · 判为假轨迹剔除 {nd}", "dim")
 
         elif kind == "review_msg":
             if "rc" in d:
@@ -569,6 +615,11 @@ class App(_Base):
                 self.tree.see(str(i))
                 break
         self.nb.select(0)
+        # 处理完把输出目录挂到「模型训练」页，那边不用再手选
+        try:
+            self.unet.on_batch_done()
+        except Exception:
+            pass
 
     def _finish_ui(self):
         self.btn_start.config(state="normal")
@@ -757,7 +808,51 @@ class App(_Base):
         else:
             self._log("已取消导出训练数据", "dim")
 
+    # ------------------------------------------------------------ U-Net 判据
+    def _ckpt_candidates(self) -> list[Path]:
+        """权重可能放的位置，按可信度排序。"""
+        out = []
+        if getattr(self, "unet_ckpt", None):
+            out.append(Path(self.unet_ckpt))
+        if self.out_root:
+            out.append(Path(self.out_root) / "models" / "best_unet.pt")
+        out.append(Path.cwd() / "models" / "best_unet.pt")
+        out.append(Path.home() / "Desktop" / "UNet训练" / "models" / "best_unet.pt")
+        return out
 
-def run():
-    app = App()
+    def _find_ckpt(self) -> Path | None:
+        for p in self._ckpt_candidates():
+            try:
+                if p.is_file():
+                    return p
+            except OSError:
+                continue
+        return None
+
+    def _sync_unet_state(self):
+        """没有权重就把开关置灰，避免勾了跑起来才发现没模型。"""
+        ck = self._find_ckpt()
+        if ck is None:
+            self.unet_var.set(False)
+            self.unet_chk.config(state="disabled", fg="#B0B6BE")
+        else:
+            self.unet_chk.config(state="normal", fg=MUTED)
+
+    def _on_unet_toggle(self):
+        ck = self._find_ckpt()
+        if self.unet_var.get():
+            if ck is None:
+                self.unet_var.set(False)
+                self._log("没找到权重 best_unet.pt：先到「模型训练」页训练，"
+                          "或把权重放进 输出目录\\models\\", "warn")
+                return
+            self._log(f"已启用 U-Net 判据（补漏检 + 压多报）：{ck}", "dim")
+            self._log("  每个阵多一次整图推理，耗时约 2~3 倍；"
+                      "结果不受影响时可随时取消勾选", "dim")
+        else:
+            self._log("已关闭 U-Net 判据，回到纯规则", "dim")
+
+
+def run(initial: list[str] | None = None):
+    app = App(initial)
     app.mainloop()

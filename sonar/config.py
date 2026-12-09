@@ -27,6 +27,14 @@ class Params:
     max_width_con: float = 20.0  # 宽混响脊剔除：仅当对比度在 (0, 此值] 才剔
     mode: str | None = None     # 强制画法 wide/rail/facet，None=自动
 
+    # ---- U-Net 模型判据（unet_ckpt 为空 = 不启用，结果与纯规则完全一致）----
+    # 默认值就是 44 阵实测定下来的工作点：数量对 34/44 → 38/44，像素 acc 0.912 → 0.954
+    unet_ckpt: str = ""         # 权重路径，如 models/best_unet.pt
+    unet_mode: str = "both"     # pre=补漏检 / post=压多报 / both=两者都做
+    unet_thr: float = 0.8       # 概率阈值：判"这块像素像目标"（0.5 太松，虚警压不住）
+    unet_cov: float = 0.6       # post 用：轨迹命中帧占比下限
+    unet_thr_low: float = 4.0   # pre 用：在模型确信处重新检测的低阈值（σ）
+
     def as_dict(self) -> dict:
         return asdict(self)
 
@@ -44,15 +52,22 @@ class Params:
         """参数指纹：影响轨迹结果的字段 + 逻辑版本，用于缓存失效判断。"""
         d = self.as_dict()
         d.pop("mode", None)
+        # 没挂模型时，这几个字段对结果毫无影响 —— 剔掉，免得让旧缓存白白失效
+        if not d.get("unet_ckpt"):
+            for k in ("unet_ckpt", "unet_mode", "unet_thr", "unet_cov", "unet_thr_low"):
+                d.pop(k, None)
         d["_logic"] = CACHE_VERSION
         raw = json.dumps(d, sort_keys=True)
         return hashlib.md5(raw.encode()).hexdigest()[:8]
 
     def label(self) -> str:
         """一句话描述主要参数，写进报告和界面。"""
-        return (f"thr={self.thr}σ · 背景窗 {self.bg_w} · 平滑 {self.t_smooth} 帧 · "
+        base = (f"thr={self.thr}σ · 背景窗 {self.bg_w} · 平滑 {self.t_smooth} 帧 · "
                 f"门限 {self.gate:g} · 最短 {self.min_len} 帧 · 宽度判据 {self.min_frac_wide} · "
                 f"伴生剔除 {self.ghost_flat:g}")
+        if self.unet_ckpt:
+            base += f" · U-Net {self.unet_mode}（p≥{self.unet_thr:g}）"
+        return base
 
 
 # 预设：界面下拉框直接读这里；键是界面显示名

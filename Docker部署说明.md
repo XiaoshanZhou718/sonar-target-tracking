@@ -5,11 +5,11 @@
 | | 说明 |
 |---|---|
 | ✅ 能 | 批量处理数据（`python -m sonar.cli`）、出三栏图、写 Excel 输出报告、数量核对 |
-| ❌ 不能 | 图形界面（`3-处理系统.bat`）、人工复核窗口（`2-人工复核.bat`） |
+| ❌ 不能 | 图形界面（`声呐分析系统.bat` 打开的窗口）、人工复核窗口 |
 
 原因：这两个功能基于 tkinter，需要桌面环境。容器里没有显示器，强行要界面得装 X server，成本远高于直接在 Windows 上双击 bat。
 
-**结论**：容器用来「扔到服务器上无人值守跑批」，桌面端继续用那三个 bat，两者共用同一套 `sonar/` 源码和同一套缓存格式。
+**结论**：容器用来「扔到服务器上无人值守跑批」，桌面端继续用那一个 bat，两者共用同一套 `sonar/` 源码和同一套缓存格式。
 
 ---
 
@@ -97,9 +97,9 @@ SimHei（Windows）→ 微软雅黑 → 苹方（macOS）→ Noto Sans CJK → �
 
 | 桌面端 | 容器里 |
 |---|---|
-| `1-运行.bat` 单批出图 | `docker run -v 数据:/data sonar-cli /data/某个.npz` |
-| `3-处理系统.bat` 批量 | `docker run -v 数据:/data sonar-cli` |
-| `2-人工复核.bat` | **没有对应**，回到 Windows 做 |
+| `声呐分析系统.bat` → 单批出图 | `docker run -v 数据:/data sonar-cli /data/某个.npz` |
+| `声呐分析系统.bat` → 批量处理 | `docker run -v 数据:/data sonar-cli` |
+| 人工复核窗口 | **没有对应**，回到 Windows 做 |
 
 两边共用的东西：`sonar/` 源码、`.sonar_cache` 缓存格式、参数指纹规则。所以在容器里算过的数据，拷回 Windows 再跑会命中缓存（前提是数据路径和 mtime 没变，Windows 与 Linux 的路径不同，实际上不会命中——这是缓存设计的正常表现）。
 
